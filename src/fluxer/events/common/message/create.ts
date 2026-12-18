@@ -1,0 +1,86 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { Events, type Message } from 'wumbly';
+import { client, commands, createEvent, voiceManager } from '#base';
+import config from '#nori/config/default.config.js';
+import { db } from '#nori/db/index.js';
+import { resolveLanguage } from '#nori/i18n/index.js';
+import { blocksCommand, formatRemaining, type BlacklistData } from '#nori/lib/blacklist.js';
+import { claimMessage, isFreshGuild } from '#nori/structures/functions/client/info/claim.js';
+
+const isBotMention = (content: string, botId?: string) =>
+  !!botId && (content === `<@${botId}>` || content === `<@!${botId}>`);
+
+type UserData = { language?: string; blacklist?: BlacklistData };
+
+createEvent({
+  name: 'Message Create',
+  event: Events.MessageCreate,
+  run: async (message: Message) => {
+    if (message.author.bot || !message.guildId) return;
+
+    const guildId: string = String(message.guildId ?? "");
+
+    const [guild, user] = (await Promise.all([
+      db.guild.findOne({ guildId }).select('prefix').lean(),
+      db.user.findOne({ userId: message.author.id }).select('language blacklist').lean(),
+    ])) as [{ prefix?: string } | null, UserData | null];
+
+    const prefix = guild?.prefix || config.prefix;
+
+    if (isBotMention(message.content.trim(), (client.user as any)?.id)) {
+      if (isFreshGuild(guildId) && !(await claimMessage(guildId as string, message.id as string))) return;
+
+      const t = resolveLanguage(user?.language ?? 'en-US');
+      await message.reply(t.general.mention(prefix)).catch(() => null);
+      return;
+    }
+
+    if (!message.content.toLowerCase().startsWith(prefix.toLowerCase())) return;
+
+    const [rawName, ...args] = message.content.slice(prefix.length).trim().split(/\s+/);
+    const command = commands.get((rawName ?? '').toLowerCase());
+    if (!command) return;
+
+    if (isFreshGuild(guildId) && !(await claimMessage(guildId as string, message.id as string))) return;
+
+    const t = resolveLanguage(user?.language ?? config.locale);
+
+    const isDeveloper = (config.developerIds as readonly string[]).includes(message.author.id);
+
+    const blacklist = user?.blacklist;
+
+    if (blocksCommand(blacklist, command.category) && !isDeveloper) {
+      const remaining = formatRemaining(blacklist?.expiresAt ?? null);
+
+      await message
+        .reply(t.general.blacklisted(blacklist?.reason ?? null, blacklist?.category ?? null, remaining))
+        .catch(() => null);
+      return;
+    }
+
+    try {
+      await command.run({
+        client,
+        message,
+        user: message.author,
+        guildId: guildId as string,
+        channelId: String(message.channelId ?? ""),
+        args,
+        prefix,
+        commands,
+        voiceManager,
+        reply: message.reply.bind(message),
+      });
+    } catch (error) {
+      await message.reply(t.general.error).catch(() => null);
+
+      const err = error instanceof Error ? error : new Error(String(error));
+
+      logger.error(err.message, err, {
+        command: command.name,
+        guildId: guildId as string,
+        channelId: String(message.channelId ?? ""),
+      });
+    }
+  },
+});
